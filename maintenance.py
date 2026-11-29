@@ -35,6 +35,13 @@ def _db(config):
     return kanban_db, path, board
 
 
+def _connect_board(kb, path):
+    connect = getattr(kb, 'connect', None)
+    if connect is None:
+        from hermes_cli.kanban_db_connect import connect
+    return connect(db_path=path)
+
+
 def available(home, config):
     worker = config.get('maintenance_profile')
     if not isinstance(worker, str) or not SLUG.fullmatch(worker):
@@ -107,7 +114,7 @@ def enqueue(home, config, offer, selected):
     if 'restart' in selected:
         lines.append('Do not restart any service. The plugin schedules the approved restart after completion.')
     lines.append('Complete the card with a short summary of the work.')
-    with closing(kb.connect(db_path=db_path)) as db:
+    with closing(_connect_board(kb, db_path)) as db:
         return kb.create_task(db, title='Approved Hermes maintenance', body='\n'.join(lines),
                               assignee=details['worker'], board=board, workspace_kind='scratch',
                               idempotency_key=f'{NAME}:{offer["report_id"]}')
@@ -211,7 +218,7 @@ def _finish(home, config, report_store, task_id=None, send_result=True):
     if resolved is None:
         return
     kb, path, _ = resolved
-    with report_store._connect() as db, closing(kb.connect(db_path=path)) as kanban:
+    with report_store._connect() as db, closing(_connect_board(kb, path)) as kanban:
         db.execute('BEGIN IMMEDIATE')
         rows = db.execute("SELECT * FROM offers WHERE status='consumed' AND (? IS NULL OR card_id=?) AND result_state IS NULL",
                           (task_id, task_id)).fetchall()
@@ -239,8 +246,9 @@ def _finish(home, config, report_store, task_id=None, send_result=True):
                 text = f'Maintenance card {card.id} is complete. {card.result or ""}'
                 if restart_state:
                     text += f' Restart: {restart_state}.'
+                # Keep the short poll here: the approval store holds a write lock.
                 state, _ = delivery.Graph(home, config).send('Hermes maintenance result', '<p>' + html.escape(text) + '</p>',
-                                                             row['report_id'], recipients=[row['owner']])
+                                                             row['report_id'], recipients=[row['owner']], extended_poll=False)
                 db.execute('UPDATE offers SET result_state=? WHERE report_id=?', (state, row['report_id']))
 
 

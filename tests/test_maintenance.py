@@ -1,6 +1,8 @@
 import datetime as dt
 import sqlite3
+import sys
 import time
+from types import ModuleType
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ import pytest
 from run import load
 
 maintenance = load().maintenance
+real_db = maintenance._db
 REPORT = 'a' * 32
 CARD = 't_test'
 
@@ -146,3 +149,74 @@ def test_card_cannot_change_while_approval_claim_commits(approved, monkeypatch):
     monkeypatch.setattr(sqlite3, 'connect', connect_traced)
     maintenance.update(home, config, REPORT)
     assert commits == [sqlite3.SQLITE_BUSY]
+
+
+@pytest.fixture(params=['legacy', 'fallback'])
+def kanban_api(request, approved, monkeypatch):
+    monkeypatch.setattr(maintenance, '_db', real_db)
+    package = ModuleType('hermes_cli')
+    package.__path__ = []
+    kb = ModuleType('hermes_cli.kanban_db')
+    connector = ModuleType('hermes_cli.kanban_db_connect')
+    fallback_connect = Mock(side_effect=lambda db_path: sqlite3.connect(db_path))
+    connector.connect = fallback_connect
+    connect = fallback_connect
+    if request.param == 'legacy':
+        connect = Mock(side_effect=lambda db_path: sqlite3.connect(db_path))
+        kb.connect = connect
+    kb.kanban_db_path = lambda board: approved[2]
+    kb.get_current_board = lambda: 'test'
+
+    def create_task(db, **kwargs):
+        db.execute('INSERT INTO tasks (id, status, assignee, idempotency_key) VALUES (?, ?, ?, ?)',
+                   ('t_new', 'todo', kwargs['assignee'], kwargs['idempotency_key']))
+        db.commit()
+        return 't_new'
+
+    def get_task(db, task_id):
+        db.row_factory = sqlite3.Row
+        row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+        return SimpleNamespace(**dict(row)) if row else None
+
+    kb.create_task = create_task
+    kb.get_task = get_task
+    package.kanban_db = kb
+    monkeypatch.setitem(sys.modules, 'hermes_cli', package)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_db', kb)
+    monkeypatch.setitem(sys.modules, 'hermes_cli.kanban_db_connect', connector)
+    return kb, connect, fallback_connect, request.param
+
+
+def test_enqueue_uses_available_kanban_connector(approved, kanban_api):
+    home, config, board, _ = approved
+    kb, connect, fallback_connect, variant = kanban_api
+    offer = {'plan': maintenance.plan(home, config), 'report_id': REPORT}
+    assert maintenance.enqueue(home, config, offer, ['plugins']) == 't_new'
+    with sqlite3.connect(board) as db:
+        assert db.execute('SELECT assignee, idempotency_key FROM tasks WHERE id=?', ('t_new',)).fetchone() == (
+            'worker', f'{maintenance.NAME}:{REPORT}')
+    connect.assert_called_once_with(db_path=board)
+    if variant == 'legacy':
+        fallback_connect.assert_not_called()
+    assert hasattr(kb, 'connect') == (variant == 'legacy')
+
+
+def test_completion_uses_available_kanban_connector(approved, kanban_api, monkeypatch):
+    home, config, board, _ = approved
+    kb, connect, fallback_connect, variant = kanban_api
+    with sqlite3.connect(board) as db:
+        db.execute('ALTER TABLE tasks ADD COLUMN completed_at INTEGER')
+        db.execute('ALTER TABLE tasks ADD COLUMN result TEXT')
+        db.execute("UPDATE tasks SET status='done', completed_at=?, result='finished'", (int(time.time()),))
+    send = Mock(return_value=('sent', None))
+    monkeypatch.setattr(maintenance.delivery, 'Graph', lambda *_: SimpleNamespace(send=send))
+    store = maintenance.approval.Store(home / maintenance.NAME / 'approvals.sqlite3')
+    maintenance._finish(home, config, store, task_id=CARD)
+    with store._connect() as db:
+        assert db.execute('SELECT result_state FROM offers WHERE report_id=?', (REPORT,)).fetchone()[0] == 'sent'
+    send.assert_called_once_with('Hermes maintenance result', '<p>Maintenance card t_test is complete. finished</p>',
+                                 REPORT, recipients=['owner@example.test'], extended_poll=False)
+    connect.assert_called_once_with(db_path=board)
+    if variant == 'legacy':
+        fallback_connect.assert_not_called()
+    assert hasattr(kb, 'connect') == (variant == 'legacy')

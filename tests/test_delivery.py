@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import delivery
 
@@ -86,6 +86,55 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(sent, {'mailbox': 'bot@example.com', 'id': 's1', 'conversationId': 'c1', 'sentDateTime': SENT['sentDateTime']})
         self.assertEqual(self.graph._request.call_args.args[2]['message']['subject'], SENT['subject'])
         self.assertIn('subject+eq', self.graph._messages.call_args.args[0])
+
+    @patch('delivery.time.sleep')
+    def test_sent_items_polling_exhausts_full_budget(self, sleep):
+        self.graph._request = Mock(return_value=(202, {}))
+        self.graph._messages = Mock(return_value=[])
+
+        self.assertEqual(self.graph.send('Report', 'x', 'abc'), ('ambiguous', None))
+        self.assertEqual(self.graph._messages.call_count, 13)
+        self.assertEqual(sleep.call_args_list, [call(25)] * 12)
+        self.graph._request.assert_called_once()
+        self.assertEqual(self.graph._request.call_args.args[:2], ('POST', '/me/sendMail'))
+
+    @patch('delivery.time.sleep')
+    def test_short_poll_budget_and_exception(self, sleep):
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+                sleep.reset_mock()
+                self.graph._request = Mock(return_value=(202, {}))
+                self.graph._messages = Mock(side_effect=TimeoutError() if failure else None, return_value=[])
+                self.assertEqual(self.graph.send('Report', 'x', 'abc', extended_poll=False), ('ambiguous', None))
+                self.assertEqual(self.graph._messages.call_count, 1 if failure else 4)
+                self.assertEqual(sleep.call_args_list, [] if failure else [call(2)] * 3)
+                self.graph._request.assert_called_once()
+
+    @patch('delivery.time.sleep')
+    def test_sent_items_match_on_last_poll(self, sleep):
+        self.graph._request = Mock(return_value=(202, {}))
+        self.graph._messages = Mock(side_effect=[[] for _ in range(12)] + [[SENT]])
+
+        state, sent = self.graph.send('Report', 'x', 'abc')
+        self.assertEqual(state, 'sent')
+        self.assertEqual(sent, {**OFFER, 'sentDateTime': SENT['sentDateTime']})
+        self.assertEqual(self.graph._messages.call_count, 13)
+        self.assertEqual(sleep.call_args_list, [call(25)] * 12)
+        self.graph._request.assert_called_once()
+        self.assertEqual(self.graph._request.call_args.args[:2], ('POST', '/me/sendMail'))
+
+    @patch('delivery.time.sleep')
+    def test_sent_items_transient_list_failure_recovers_without_resending(self, sleep):
+        self.graph._request = Mock(return_value=(202, {}))
+        self.graph._messages = Mock(side_effect=[TimeoutError('list failed'), [SENT]])
+
+        state, sent = self.graph.send('Report', 'x', 'abc')
+        self.assertEqual(state, 'sent')
+        self.assertEqual(sent, {**OFFER, 'sentDateTime': SENT['sentDateTime']})
+        self.assertEqual(self.graph._messages.call_count, 2)
+        sleep.assert_called_once_with(25)
+        self.graph._request.assert_called_once()
+        self.assertEqual(self.graph._request.call_args.args[:2], ('POST', '/me/sendMail'))
 
     def test_send_rejection_and_unknown(self):
         for code, state in [(400, 'definite'), (403, 'definite'), (429, 'definite'), (500, 'ambiguous'), (503, 'ambiguous')]:

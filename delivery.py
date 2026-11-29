@@ -115,7 +115,7 @@ class Graph:
             path = next_link[len(BASE):]
         raise RuntimeError('Graph pagination limit')
 
-    def send(self, subject, html, report_id, recipients=None):
+    def send(self, subject, html, report_id, recipients=None, *, extended_poll=True):
         to = self.config.get('recipients') if recipients is None else recipients
         if not (_enabled(self.config, 'graph') and isinstance(self.sender, str) and self.sender and _addresses(to) and isinstance(report_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', report_id) and isinstance(subject, str) and '\n' not in subject and '\r' not in subject):
             return 'definite', None
@@ -136,7 +136,9 @@ class Graph:
         if status != 202:
             return ('definite' if status in (400, 401, 403, 404, 405, 413, 415, 422, 429) else 'ambiguous'), None
         query = parse.urlencode({'$filter': "subject eq '" + tagged.replace("'", "''") + "'", '$select': 'subject,id,conversationId,sentDateTime,from', '$top': '100'})
-        for attempt in range(4):
+        # Graph can take minutes to show an accepted send in Sent Items.
+        polls, interval = (13, 25) if extended_poll else (4, 2)
+        for attempt in range(polls):
             try:
                 messages = self._messages('/me/mailFolders/sentitems/messages?' + query)
                 matches = [m for m in messages if m.get('subject') == tagged]
@@ -149,9 +151,11 @@ class Graph:
                         return 'sent', {'mailbox': self.sender, **{k: m[k] for k in ('id', 'conversationId', 'sentDateTime')}}
                     return 'ambiguous', None
             except Exception:
-                return 'ambiguous', None
-            if attempt < 3:
-                time.sleep(2)
+                # A failed list does not justify sending another copy.
+                if not extended_poll:
+                    return 'ambiguous', None
+            if attempt < polls - 1:
+                time.sleep(interval)
         return 'ambiguous', None
 
     def replies(self, offer):
